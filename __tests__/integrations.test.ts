@@ -116,6 +116,8 @@ describe("read-only MCP and REST", () => {
     expect(listTools({ ...context, scopes: [] })).toEqual([]);
     expect(listTools(context).map(tool => tool.name)).toEqual(["list_campaigns", "get_campaign", "get_campaign_stats"]);
     expect(listTools(context).every(tool => tool.annotations.readOnlyHint)).toBe(true);
+    expect(listTools({ ...context, scopes: ["instagram:read"] }).map(tool => tool.name)).toEqual(["instagram_overview", "instagram_account_insights", "instagram_post_image"]);
+    await expect(callTool(context, "instagram_overview", {})).rejects.toMatchObject({ status: 403 });
     await expect(callTool(context, "create_draft", {})).rejects.toMatchObject({ status: 404 });
     await expect(callTool({ ...context, scopes: [] }, "get_campaign", { id: "test" })).rejects.toMatchObject({ status: 403 });
   });

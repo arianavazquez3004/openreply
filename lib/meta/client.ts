@@ -1003,3 +1003,99 @@ export async function debugToken(inputToken: string, accessToken: string) {
   const response = await fetch(url.toString());
   return handleResponse(response);
 }
+
+/** Account-level totals for a window, keyed by metric name. Missing = unavailable. */
+export type AccountInsightTotals = Record<string, number | null>;
+
+// Account metrics that accept metric_type=total_value. Each is requested on
+// its own so one unsupported metric (they vary by account type and size)
+// cannot hide the others.
+const ACCOUNT_TOTAL_METRICS = [
+  "reach",
+  "views",
+  "accounts_engaged",
+  "total_interactions",
+  "likes",
+  "comments",
+  "saves",
+  "shares",
+  "profile_views",
+  "website_clicks",
+  "follows_and_unfollows",
+];
+
+/**
+ * Fetch account-level insight totals for the last `days` days (max 30).
+ * Requires `instagram_business_manage_insights`. Metrics Instagram rejects for
+ * this account come back as null; a missing permission throws PermissionError.
+ */
+export async function getAccountInsightTotals(
+  auth: MetaAuth,
+  instagramAccountId: string,
+  days = 7
+): Promise<AccountInsightTotals> {
+  const accessToken = tokenOf(auth);
+  const span = Math.min(Math.max(Math.round(days), 1), FOLLOWER_INSIGHT_MAX_DAYS);
+  const until = Math.floor(Date.now() / 1000);
+  const since = until - span * 86_400;
+  const node = isUnified(auth) ? instagramAccountId : "me";
+
+  const entries = await Promise.all(
+    ACCOUNT_TOTAL_METRICS.map(async (metric): Promise<[string, number | null]> => {
+      const url = new URL(`${instagramGraphBase(auth)}/${node}/insights`);
+      url.searchParams.set("metric", metric);
+      url.searchParams.set("period", "day");
+      url.searchParams.set("metric_type", "total_value");
+      if (metric === "follows_and_unfollows") url.searchParams.set("breakdown", "follow_type");
+      url.searchParams.set("since", String(since));
+      url.searchParams.set("until", String(until));
+      url.searchParams.set("access_token", accessToken);
+      try {
+        const data = await handleResponse<{
+          data: Array<{
+            name: string;
+            total_value?: {
+              value?: number;
+              breakdowns?: Array<{ results?: Array<{ dimension_values?: string[]; value?: number }> }>;
+            };
+          }>;
+        }>(await fetch(url.toString()));
+        const entry = data.data.find((d) => d.name === metric);
+        if (metric === "follows_and_unfollows") {
+          const results = entry?.total_value?.breakdowns?.[0]?.results ?? [];
+          const get = (k: string) =>
+            results.find((r) => r.dimension_values?.[0] === k)?.value ?? 0;
+          return results.length ? [metric, get("FOLLOWER") - get("NON_FOLLOWER")] : [metric, null];
+        }
+        return [metric, entry?.total_value?.value ?? null];
+      } catch (err) {
+        if (err instanceof PermissionError && err.code !== 100) throw err;
+        return [metric, null];
+      }
+    })
+  );
+  return Object.fromEntries(entries);
+}
+
+/** Download one post's preview image (cover for reels) as base64. */
+export async function getMediaPreview(
+  auth: MetaAuth,
+  mediaId: string,
+  maxBytes = 1_500_000
+): Promise<{ contentType: string; base64: string } | null> {
+  const url = new URL(`${instagramGraphBase(auth)}/${mediaId}`);
+  url.searchParams.set("fields", "media_type,media_url,thumbnail_url");
+  url.searchParams.set("access_token", tokenOf(auth));
+  const media = await handleResponse<{ media_type?: string; media_url?: string; thumbnail_url?: string }>(
+    await fetch(url.toString())
+  );
+  const src = media.media_type === "VIDEO" ? media.thumbnail_url ?? media.media_url : media.media_url ?? media.thumbnail_url;
+  if (!src || !src.startsWith("https://")) return null;
+  const image = await fetch(src);
+  if (!image.ok) return null;
+  const contentType = image.headers.get("content-type") ?? "image/jpeg";
+  if (!contentType.startsWith("image/")) return null;
+  const bytes = Buffer.from(await image.arrayBuffer());
+  if (bytes.length > maxBytes) return null;
+  return { contentType, base64: bytes.toString("base64") };
+}
